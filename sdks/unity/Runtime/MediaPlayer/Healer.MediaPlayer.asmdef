@@ -1,0 +1,16 @@
+{
+  "name": "Healer.MediaPlayer",
+  "rootNamespace": "Healer.Sdk.MediaPlayer",
+  "references": [
+    "Healer.Core"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

@@ -1,0 +1,51 @@
+services:
+  healer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    expose:
+      - "49210"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /run/sentinel-healer:/run/sentinel-healer
+      - healer_data:/var/lib/sentinel-healer
+      - healer_logs:/var/log/sentinel-healer
+    environment:
+      SENTINEL_HOST: "0.0.0.0"
+      SENTINEL_PORT: "${SENTINEL_PORT:-49210}"
+      SENTINEL_PUBLIC_URL: "${SENTINEL_PUBLIC_URL:-https://healer.example.com}"
+      CORS_ALLOW_ORIGINS: "${CORS_ALLOW_ORIGINS:-https://healer.example.com,https://web.telegram.org}"
+      SENTINEL_INGEST_KEY: "${SENTINEL_INGEST_KEY:-}"
+      REQUIRE_INGEST_AUTH: "${REQUIRE_INGEST_AUTH:-false}"
+      DATABASE_URL: "${DATABASE_URL:-sqlite+aiosqlite:////var/lib/sentinel-healer/sentinel.db}"
+      JWT_SECRET: "${JWT_SECRET}"
+      JWT_TTL_SECONDS: "${JWT_TTL_SECONDS:-900}"
+      LLM_PROVIDER: "${LLM_PROVIDER:-openai}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-https://api.openai.com/v1}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_MODEL: "${LLM_MODEL:-gpt-4o-mini}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_BOT_USERNAME: "${TELEGRAM_BOT_USERNAME:-}"
+      TELEGRAM_WEBHOOK_SECRET: "${TELEGRAM_WEBHOOK_SECRET:-}"
+      TELEGRAM_ALLOWED_USER_IDS: "${TELEGRAM_ALLOWED_USER_IDS:-}"
+      TELEGRAM_ADMIN_CHAT_ID: "${TELEGRAM_ADMIN_CHAT_ID:-}"
+      HOSTINGER_API_TOKEN: "${HOSTINGER_API_TOKEN:-}"
+      HOSTINGER_VPS_ID: "${HOSTINGER_VPS_ID:-}"
+    networks:
+      - service-network
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=service-network"
+      - "traefik.http.routers.healer-app.rule=Host(`${SENTINEL_DOMAIN:-healer.example.com}`)"
+      - "traefik.http.routers.healer-app.entrypoints=websecure"
+      - "traefik.http.routers.healer-app.tls.certresolver=letsencrypt"
+      - "traefik.http.services.healer-app.loadbalancer.server.port=49210"
+
+volumes:
+  healer_data:
+  healer_logs:
+
+networks:
+  service-network:
+    external: true

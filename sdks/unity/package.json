@@ -1,0 +1,9 @@
+{
+  "name": "com.healer.unity.sdk",
+  "version": "1.0.0",
+  "displayName": "Autonomous Error Healer Unity & TMA SDK",
+  "description": "Modular multi-platform error reporting, Telegram Mini App JS bridge, and cross-platform video playback adapter for WebGL, Android, and iOS.",
+  "unity": "2022.3",
+  "keywords": ["error-reporting", "telegram", "mini-app", "webgl", "android", "ios"],
+  "license": "MIT"
+}

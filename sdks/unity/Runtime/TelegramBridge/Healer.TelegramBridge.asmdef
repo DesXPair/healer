@@ -1,0 +1,16 @@
+{
+  "name": "Healer.TelegramBridge",
+  "rootNamespace": "Healer.Sdk.TelegramBridge",
+  "references": [
+    "Healer.Core"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

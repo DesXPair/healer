@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic check for SentinelHeal Git updates
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30
+Persistent=true
+Unit=sentinel-healer-updater.service
+
+[Install]
+WantedBy=timers.target

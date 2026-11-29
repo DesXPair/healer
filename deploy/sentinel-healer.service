@@ -1,0 +1,33 @@
+[Unit]
+Description=SentinelHeal VPS Error Mediator, Deployment Observer & Self-Healing Daemon
+After=network.target docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+User=sentinel-healer
+Group=sentinel-healer
+WorkingDirectory=/opt/sentinel-healer
+EnvironmentFile=/etc/sentinel-healer/config.env
+
+# Execute via isolated python virtual environment
+ExecStart=/opt/sentinel-healer/venv/bin/uvicorn sentinel_daemon.main:app --host 127.0.0.1 --port ${SENTINEL_PORT} --workers 1
+
+Restart=always
+RestartSec=5
+
+# Hardened Systemd Sandboxing (Non-negotiable security requirements)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/sentinel-healer /var/log/sentinel-healer /run/sentinel-healer /etc/sentinel-healer -/run/docker.sock
+
+# Process and file limits
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sentinel-healer
+
+[Install]
+WantedBy=multi-user.target

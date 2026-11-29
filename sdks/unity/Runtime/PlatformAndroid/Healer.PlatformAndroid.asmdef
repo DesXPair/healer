@@ -1,0 +1,18 @@
+{
+  "name": "Healer.PlatformAndroid",
+  "rootNamespace": "Healer.Sdk.PlatformAndroid",
+  "references": [
+    "Healer.Core"
+  ],
+  "includePlatforms": [
+    "Android"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

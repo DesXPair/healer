@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Autonomous Error Healer · Control Center</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/tma-static/styles.css" />
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="/tma-static/app.js" defer></script>
+</head>
+<body>
+  <header class="tma-header">
+    <div class="tma-header-inner">
+      <div class="brand-group">
+        <span class="tls-pill">
+          <span class="pulse-dot" id="header-pulse"></span>
+          <span id="header-domain">Protected Node</span>
+        </span>
+      </div>
+      <div class="brand-group">
+        <button id="refresh-btn" class="icon-btn" type="button" aria-label="Refresh telemetry">
+          ↻
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="tma-main">
+    <!-- Host Telemetry Card -->
+    <section class="card" id="host-card">
+      <div class="row-between">
+        <div class="row-wrap">
+          <span class="pulse-dot" id="vps-status-dot"></span>
+          <strong id="vps-hostname">healer-vps</strong>
+          <span class="badge badge-primary" id="vps-template">Managed Host</span>
+        </div>
+        <span class="badge badge-container" id="auth-state-badge">Authenticating...</span>
+      </div>
+
+      <div class="telemetry-grid">
+        <div class="metric-box">
+          <div class="metric-label">CPU</div>
+          <div class="metric-value" id="metric-cpu">--%</div>
+          <div class="progress-track"><div class="progress-fill" id="bar-cpu"></div></div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">RAM</div>
+          <div class="metric-value" id="metric-ram">--%</div>
+          <div class="progress-track"><div class="progress-fill cyan" id="bar-ram"></div></div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">ACTIVE</div>
+          <div class="metric-value" id="metric-errors">0</div>
+          <div class="metric-label" id="metric-uptime">UPTIME --</div>
+        </div>
+      </div>
+    </section>
+
+    <div id="status-banner" class="status-banner hidden"></div>
+
+    <!-- Tab: Dossiers -->
+    <section id="tab-dossiers">
+      <div class="row-between" style="margin-bottom: 8px;">
+        <div class="row-wrap">
+          <strong style="font-size: 15px;">Active Error Dossiers</strong>
+          <span class="badge badge-critical" id="active-count-badge">0 ACTIVE</span>
+        </div>
+      </div>
+
+      <div class="filter-row" id="filter-row">
+        <button class="filter-pill active" data-filter="all" type="button">All</button>
+        <button class="filter-pill" data-filter="analyzed" type="button">Analyzed</button>
+        <button class="filter-pill" data-filter="new" type="button">Pending AI</button>
+      </div>
+
+      <div id="dossiers-list" style="display: flex; flex-direction: column; gap: 12px; margin-top: 10px;"></div>
+    </section>
+
+    <!-- Tab: Containers -->
+    <section id="tab-containers" class="hidden">
+      <div class="row-between" style="margin-bottom: 8px;">
+        <strong style="font-size: 15px;">Docker &amp; Dokploy Containers</strong>
+      </div>
+      <div id="containers-list" style="display: flex; flex-direction: column; gap: 10px;"></div>
+    </section>
+
+    <!-- Tab: Audit Log -->
+    <section id="tab-audit" class="hidden">
+      <div class="row-between" style="margin-bottom: 8px;">
+        <strong style="font-size: 15px;">Immutable Audit Trail</strong>
+      </div>
+      <div id="audit-list" style="display: flex; flex-direction: column; gap: 8px;"></div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <div class="bottom-nav-inner">
+      <button class="nav-tab active" data-tab="dossiers" type="button">
+        <span>Dossiers</span>
+      </button>
+      <button class="nav-tab" data-tab="containers" type="button">
+        <span>Containers</span>
+      </button>
+      <button class="nav-tab" data-tab="audit" type="button">
+        <span>Audit Log</span>
+      </button>
+    </div>
+  </nav>
+</body>
+</html>

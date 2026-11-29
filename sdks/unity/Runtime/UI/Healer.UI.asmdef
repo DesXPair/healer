@@ -1,0 +1,17 @@
+{
+  "name": "Healer.UI",
+  "rootNamespace": "Healer.Sdk.UI",
+  "references": [
+    "Healer.Core",
+    "Healer.TelegramBridge"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

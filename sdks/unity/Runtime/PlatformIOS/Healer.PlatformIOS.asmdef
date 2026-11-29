@@ -1,0 +1,18 @@
+{
+  "name": "Healer.PlatformIOS",
+  "rootNamespace": "Healer.Sdk.PlatformIOS",
+  "references": [
+    "Healer.Core"
+  ],
+  "includePlatforms": [
+    "iOS"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

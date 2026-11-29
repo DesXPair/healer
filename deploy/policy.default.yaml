@@ -1,0 +1,71 @@
+# SentinelHeal 3-Tier Command Execution Security Policy
+# Location on VPS: /etc/sentinel-healer/policy.yaml
+
+version: 1
+
+policy:
+  # Tier 1: Read-Only Host & Container Diagnostics (scope: read)
+  tier1:
+    enabled: true
+    timeout_seconds: 30
+    max_log_tail: 1000
+    allowed_commands:
+      - name: "docker_ps"
+        binary: "docker"
+        subcommands: ["ps", "--format", "json"]
+      - name: "docker_inspect"
+        binary: "docker"
+        subcommands: ["inspect"]
+      - name: "docker_logs"
+        binary: "docker"
+        subcommands: ["logs"]
+      - name: "docker_stats"
+        binary: "docker"
+        subcommands: ["stats", "--no-stream", "--format", "json"]
+      - name: "systemctl_is_active"
+        binary: "systemctl"
+        subcommands: ["is-active"]
+      - name: "uptime"
+        binary: "uptime"
+        subcommands: []
+      - name: "free"
+        binary: "free"
+        subcommands: ["-m"]
+      - name: "df"
+        binary: "df"
+        subcommands: ["-h"]
+      - name: "git_status"
+        binary: "git"
+        subcommands: ["status"]
+      - name: "git_log"
+        binary: "git"
+        subcommands: ["log", "-n", "10", "--oneline"]
+
+  # Tier 2: Scoped Container & Deployment Operations (scope: docker:manage)
+  tier2:
+    enabled: true
+    timeout_seconds: 300
+    allowed_actions:
+      - "docker restart"
+      - "docker compose up -d --build"
+      - "docker compose pull"
+    require_registered_project: true
+
+  # Tier 3: Guarded Custom Binary Execution (scope: exec:allowlisted)
+  tier3:
+    enabled: false  # Disabled by default. Admin must explicitly toggle in /etc/sentinel-healer/policy.yaml
+    timeout_seconds: 120
+    allowed_binaries:
+      - "npm"
+      - "pnpm"
+      - "yarn"
+      - "dotnet"
+      - "pytest"
+      - "alembic"
+      - "cargo"
+    # Strict regex blocking shell metacharacters
+    blocked_metacharacters_regex: "[;&|`$><\n\r]"
+    require_registered_project: true
+
+  audit:
+    log_file: "/var/log/sentinel-healer/audit.jsonl"
