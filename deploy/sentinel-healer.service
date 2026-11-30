@@ -10,8 +10,8 @@ Group=sentinel-healer
 WorkingDirectory=/opt/sentinel-healer
 EnvironmentFile=/etc/sentinel-healer/config.env
 
-# Execute via isolated python virtual environment
-ExecStart=/opt/sentinel-healer/venv/bin/uvicorn sentinel_daemon.main:app --host 127.0.0.1 --port ${SENTINEL_PORT} --workers 1
+# Execute via isolated python virtual environment (suppress server banner header)
+ExecStart=/opt/sentinel-healer/venv/bin/uvicorn sentinel_daemon.main:app --host 127.0.0.1 --port ${SENTINEL_PORT} --workers 1 --no-server-header
 
 Restart=always
 RestartSec=5

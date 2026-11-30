@@ -73,12 +73,36 @@ class Settings(BaseSettings):
         description="Maximum allowed timestamp drift in ms for HMAC verification",
     )
     RATE_LIMIT_MAX_ATTEMPTS: int = Field(
-        default=10,
-        description="Max failed authentication attempts before temporary lockout",
+        default=5,
+        description="Max failed authentication attempts per IP before persistent exponential lockout",
     )
     RATE_LIMIT_LOCKOUT_MINUTES: int = Field(
-        default=15,
-        description="Lockout duration in minutes for IPs with repeated auth failures",
+        default=30,
+        description="Base lockout duration in minutes for IPs with repeated auth failures",
+    )
+    UNAUTH_PROBE_MAX_ATTEMPTS: int = Field(
+        default=12,
+        description="Max unauthenticated/404 probe attempts per external IP within probe window before IP block",
+    )
+    UNAUTH_PROBE_WINDOW_SECONDS: int = Field(
+        default=120,
+        description="Sliding window in seconds for tracking unauthenticated/404 scanner probes",
+    )
+    GLOBAL_LOCKDOWN_THRESHOLD: int = Field(
+        default=25,
+        description="Failed external auth attempts across all IPs within window before activating global temporary port lockdown",
+    )
+    GLOBAL_LOCKDOWN_WINDOW_SECONDS: int = Field(
+        default=60,
+        description="Sliding window in seconds for global brute-force storm detection",
+    )
+    GLOBAL_LOCKDOWN_SECONDS: int = Field(
+        default=300,
+        description="Duration in seconds to reject all external traffic during a global brute-force attack",
+    )
+    REQUIRE_HEALTH_AUTH: bool = Field(
+        default=False,
+        description="Require MCP auth even on direct loopback /api/v1/health probes (external health always requires auth)",
     )
 
     # LLM & AI Research Settings

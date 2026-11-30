@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sentinel-mcp"
-version = "1.0.0"
-description = "Zero-Config Workstation MCP Bridge for SentinelHeal Auto-Healing & Deployment Observability"
+version = "1.1.0"
+description = "Remote VPS Log Fetcher, Container Diagnostics & Auto-Healing MCP Server (connects via SENTINEL_VPS_URL and SENTINEL_API_KEY)"
 authors = [{ name = "SentinelHeal Team" }]
 readme = "README.md"
 requires-python = ">=3.10"

@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "vps-daemon"))
 
@@ -20,15 +21,55 @@ os.environ["ENABLE_DOCKER_OBSERVER"] = "false"
 os.environ["LLM_PROVIDER"] = "none"
 
 from sentinel_daemon.config import settings
-from sentinel_daemon.database import init_db
+from sentinel_daemon.database import ApiKey, Tenant, get_sessionmaker, init_db
 from sentinel_daemon.docker_observer import extract_dokploy_metadata
 from sentinel_daemon.main import app
-from sentinel_daemon.security import get_effective_client_ip
+from sentinel_daemon.security import (
+    compute_hmac_signature,
+    generate_new_api_key,
+    get_effective_client_ip,
+    reset_security_state,
+)
 from sentinel_daemon.telegram_bridge import (
     create_tma_jwt,
     verify_telegram_init_data,
     verify_tma_jwt,
 )
+
+
+async def _create_test_read_key():
+    plain_key, prefix, key_hash, scopes = generate_new_api_key("tma-test-key", ["read", "heal"])
+    async with get_sessionmaker()() as session:
+        res = await session.execute(select(Tenant).where(Tenant.name == "default"))
+        tenant = res.scalar_one()
+        session.add(
+            ApiKey(
+                tenant_id=tenant.id,
+                name="tma-test-key",
+                key_prefix=prefix,
+                key_hash=key_hash,
+                scopes=scopes,
+                is_revoked=False,
+            )
+        )
+        await session.commit()
+    return plain_key
+
+
+def _signed_headers(plain_key: str, method: str, path: str, body: bytes = b"") -> dict[str, str]:
+    ts = int(time.time() * 1000)
+    sig = compute_hmac_signature(
+        secret_key=plain_key,
+        timestamp=ts,
+        method=method,
+        path=path,
+        body=body,
+    )
+    return {
+        "Authorization": f"Bearer {plain_key}",
+        "X-Sentinel-Timestamp": str(ts),
+        "X-Sentinel-Signature": sig,
+    }
 
 
 def build_signed_init_data(bot_token: str, user_dict: dict, auth_date: int | None = None) -> str:
@@ -104,20 +145,33 @@ def test_dokploy_label_extraction():
 @pytest.mark.asyncio
 async def test_security_headers_and_tma_endpoints(monkeypatch):
     await init_db()
+    reset_security_state()
     bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
     monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", bot_token)
     monkeypatch.setattr(settings, "TELEGRAM_WEBHOOK_SECRET", "wh_secret_abc")
     monkeypatch.setattr(settings, "TELEGRAM_ALLOWED_USER_IDS", "42001")
     monkeypatch.setattr(settings, "JWT_SECRET", "super_secure_test_secret_min_32_chars!")
+    plain_key = await _create_test_read_key()
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Verify Security Headers & CSP on /tma
-        page_resp = await client.get("/tma")
+        # 1. Unauthenticated / and /tma and /tma-static MUST fail closed with 401 & blank body
+        unauth_root = await client.get("/", headers={"Accept": "text/html"})
+        assert unauth_root.status_code == 401
+        assert "healer" not in unauth_root.text.lower()
+        assert "healthy" not in unauth_root.text.lower()
+        assert unauth_root.headers["x-content-type-options"] == "nosniff"
+        assert "frame-ancestors 'self' https://web.telegram.org" in unauth_root.headers["content-security-policy"]
+        assert "strict-transport-security" in unauth_root.headers
+
+        unauth_static = await client.get("/tma-static/app.js")
+        assert unauth_static.status_code == 401
+        assert unauth_static.content == b""
+
+        # Authorized request with MCP key opens /tma cleanly
+        page_resp = await client.get("/tma", headers=_signed_headers(plain_key, "GET", "/tma"))
         assert page_resp.status_code == 200
         assert page_resp.headers["x-content-type-options"] == "nosniff"
-        assert "frame-ancestors 'self' https://web.telegram.org" in page_resp.headers["content-security-policy"]
-        assert "strict-transport-security" in page_resp.headers
 
         # 2. Verify Strict CORS (random evil origin should NOT receive Allow-Origin: *)
         cors_resp = await client.options(
@@ -174,16 +228,37 @@ def test_get_effective_client_ip():
 @pytest.mark.asyncio
 async def test_health_ingest_and_webhook_fail_closed(monkeypatch):
     await init_db()
+    reset_security_state()
     monkeypatch.setattr(settings, "SENTINEL_INGEST_KEY", "")
     monkeypatch.setattr(settings, "REQUIRE_INGEST_AUTH", False)
     monkeypatch.setattr(settings, "TELEGRAM_WEBHOOK_SECRET", "")
+    plain_key = await _create_test_read_key()
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Public health endpoint must only return minimal liveness data
+        # 1. Direct local loopback health endpoint returns minimal liveness data
         health_resp = await client.get("/api/v1/health")
         assert health_resp.status_code == 200
         assert health_resp.json() == {"status": "healthy"}
+
+        # Proxied/external /api/v1/health WITHOUT auth fails closed with 401 empty body
+        ext_health_unauth = await client.get(
+            "/api/v1/health",
+            headers={"CF-Connecting-IP": "203.0.113.19"},
+        )
+        assert ext_health_unauth.status_code == 401
+        assert ext_health_unauth.content == b""
+
+        # Proxied/external /api/v1/health WITH valid MCP key succeeds
+        ext_health_auth = await client.get(
+            "/api/v1/health",
+            headers={
+                "CF-Connecting-IP": "203.0.113.19",
+                **_signed_headers(plain_key, "GET", "/api/v1/health"),
+            },
+        )
+        assert ext_health_auth.status_code == 200
+        assert ext_health_auth.json() == {"status": "healthy"}
 
         # 2. Detailed health telemetry requires authentication
         details_resp = await client.get("/api/v1/health/details")
@@ -231,7 +306,8 @@ async def test_health_ingest_and_webhook_fail_closed(monkeypatch):
         assert ok_key.status_code == 202
         assert ok_key.json()["success"] is True
 
-        # 6. OpenAPI / Swagger endpoints must be disabled (404)
+        # 6. OpenAPI / Swagger endpoints must be disabled (404 empty body)
         for hidden_path in ("/docs", "/redoc", "/openapi.json"):
             hidden_resp = await client.get(hidden_path)
             assert hidden_resp.status_code == 404
+            assert hidden_resp.content == b""

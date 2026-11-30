@@ -177,6 +177,19 @@ class AuditLog(Base):
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 
+class BlockedIP(Base):
+    """Persisted brute-force IP bans surviving daemon restarts."""
+
+    __tablename__ = "blocked_ips"
+
+    ip_address = Column(String(64), primary_key=True)
+    reason = Column(String(256), nullable=False, default="auth_brute_force")
+    strike_count = Column(Integer, nullable=False, default=1)
+    blocked_until = Column(DateTime(timezone=True), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
+
+
 _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 

@@ -15,8 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -50,7 +49,14 @@ from sentinel_daemon.security import (
     AuthenticatedContext,
     authenticate_request,
     get_effective_client_ip,
+    is_direct_loopback,
+    is_global_lockdown_active,
+    is_ip_blocked,
+    load_blocked_ips_from_db,
+    record_auth_failure,
+    record_unauth_probe,
     require_scopes,
+    try_authenticate_request,
 )
 from sentinel_daemon.telegram_bridge import (
     create_tma_jwt,
@@ -75,8 +81,9 @@ async def lifespan(app: FastAPI):
     )
     logger.info("Initializing SentinelHeal VPS Daemon v%s...", __version__)
 
-    # 1. Initialize DB schema
+    # 1. Initialize DB schema & load persisted brute-force IP bans
     await init_db()
+    await load_blocked_ips_from_db()
 
     # 2. Start Docker observer
     t_observer = asyncio.create_task(docker_observer_loop(), name="docker_observer")
@@ -152,6 +159,27 @@ async def lifespan(app: FastAPI):
     logger.info("SentinelHeal VPS Daemon shutdown complete.")
 
 
+def _blank_unauth_response(
+    request: Request,
+    status_code: int = status.HTTP_401_UNAUTHORIZED,
+    close_conn: bool = False,
+) -> Response:
+    """Returns a blank/empty response revealing zero service or version metadata."""
+    headers = {"Cache-Control": "no-store"}
+    if close_conn:
+        headers["Connection"] = "close"
+
+    accept = request.headers.get("accept", "").lower()
+    if status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_404_NOT_FOUND) and "text/html" in accept:
+        return Response(
+            content="<!DOCTYPE html><html><head><title></title></head><body></body></html>",
+            status_code=status_code,
+            media_type="text/html",
+            headers=headers,
+        )
+    return Response(content=b"", status_code=status_code, headers=headers)
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Injects hardened security and Content Security Policy headers on every response."""
 
@@ -172,6 +200,45 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "object-src 'none'; "
             "base-uri 'self'"
         )
+        return response
+
+
+class BruteForceShieldMiddleware(BaseHTTPMiddleware):
+    """Outermost IP-blocking & global brute-force circuit-breaker middleware.
+
+    Stops accepting requests from banned IPs or during a brute-force lockdown
+    before routing, JSON parsing, or cryptographic verification runs.
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        direct_loopback = is_direct_loopback(request)
+        client_ip = get_effective_client_ip(request)
+
+        if not direct_loopback:
+            if is_global_lockdown_active() is not None:
+                return Response(
+                    content=b"",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    headers={"Connection": "close", "Cache-Control": "no-store"},
+                )
+            if is_ip_blocked(client_ip) is not None:
+                return Response(
+                    content=b"",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    headers={"Connection": "close", "Cache-Control": "no-store"},
+                )
+
+        response = await call_next(request)
+
+        if not direct_loopback and not getattr(request.state, "_auth_failure_recorded", False):
+            if response.status_code == status.HTTP_404_NOT_FOUND:
+                record_unauth_probe(client_ip, reason=f"404_probe:{request.url.path[:64]}")
+            elif response.status_code == status.HTTP_401_UNAUTHORIZED:
+                if request.url.path.startswith("/api/"):
+                    record_auth_failure(client_ip, reason=f"unauth_api:{request.url.path[:64]}", is_external=True)
+                else:
+                    record_unauth_probe(client_ip, reason=f"unauth_probe:{request.url.path[:64]}")
+
         return response
 
 
@@ -206,8 +273,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(SecurityHeadersMiddleware)
-app.add_middleware(PublicRateLimitMiddleware)
+
+@app.exception_handler(404)
+async def stealth_404_handler(request: Request, exc: HTTPException):
+    """Prevents FastAPI JSON error disclosures on unauthenticated path probes."""
+    if getattr(request.state, "_authenticated", False):
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "Not found"})
+    return _blank_unauth_response(request, status_code=status.HTTP_404_NOT_FOUND)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
@@ -222,8 +296,11 @@ app.add_middleware(
         "X-Telegram-Bot-Api-Secret-Token",
     ],
 )
+app.add_middleware(PublicRateLimitMiddleware)
+app.add_middleware(BruteForceShieldMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
-# Mount Telegram Mini App (TMA) static assets if available
+# Resolve Telegram Mini App (TMA) static assets directory (served ONLY behind MCP auth)
 def _resolve_tma_dir() -> Optional[Path]:
     candidates = [
         Path(__file__).resolve().parent.parent.parent / "tma-ui",
@@ -237,8 +314,6 @@ def _resolve_tma_dir() -> Optional[Path]:
 
 
 _TMA_DIR = _resolve_tma_dir()
-if _TMA_DIR is not None:
-    app.mount("/tma-static", StaticFiles(directory=str(_TMA_DIR)), name="tma-static")
 
 
 # ---------------------------------------------------------
@@ -304,8 +379,15 @@ class CustomExecRequest(BaseModel):
 # ---------------------------------------------------------
 
 @app.get("/api/v1/health")
-async def health_check():
-    """Minimal unauthenticated liveness check (leaks zero stack/version/LLM metadata)."""
+async def health_check(
+    request: Request,
+    db: AsyncSession = Depends(get_session),
+):
+    """Liveness check: allowed only for direct VPS loopback unless authorized via MCP key."""
+    if settings.REQUIRE_HEALTH_AUTH or not is_direct_loopback(request):
+        auth = await try_authenticate_request(request, db, required_scopes=["read"])
+        if auth is None:
+            return _blank_unauth_response(request, status.HTTP_401_UNAUTHORIZED)
     return {"status": "healthy"}
 
 
@@ -333,25 +415,25 @@ async def detailed_health_check(
 @app.post("/api/v1/ingest", status_code=status.HTTP_202_ACCEPTED)
 async def ingest_error(payload: IngestErrorRequest, request: Request):
     """Application error ingestion endpoint."""
-    peer_ip = request.client.host if request.client else ""
-    has_proxy_headers = any(
-        request.headers.get(h)
-        for h in ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-real-ip")
-    )
-    is_direct_loopback = (peer_ip in ("127.0.0.1", "::1", "localhost")) and not has_proxy_headers
+    direct_loopback = is_direct_loopback(request)
+    client_ip = get_effective_client_ip(request)
 
-    if settings.REQUIRE_INGEST_AUTH or not is_direct_loopback:
+    if settings.REQUIRE_INGEST_AUTH or not direct_loopback:
         expected_ingest_key = (settings.SENTINEL_INGEST_KEY or "").strip()
         provided_ingest_key = request.headers.get("X-Sentinel-Ingest-Key", "").strip()
         if not expected_ingest_key:
+            setattr(request.state, "_auth_failure_recorded", True)
+            record_auth_failure(client_ip, reason="ingest_disabled", is_external=not direct_loopback)
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Remote/proxied error ingestion is disabled until SENTINEL_INGEST_KEY is configured.",
+                detail="Forbidden",
             )
         if not provided_ingest_key or not hmac.compare_digest(provided_ingest_key, expected_ingest_key):
+            setattr(request.state, "_auth_failure_recorded", True)
+            record_auth_failure(client_ip, reason="invalid_ingest_key", is_external=not direct_loopback)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing X-Sentinel-Ingest-Key header.",
+                detail="Unauthorized",
             )
     # Clean and normalize paths
     clean_trace, detected_path, detected_line = strip_stack_trace_paths(payload.stack_trace)
@@ -708,11 +790,36 @@ async def get_hostinger_status(
 
 @app.get("/", include_in_schema=False)
 @app.get("/tma", include_in_schema=False)
-async def serve_tma_ui():
-    """Serves the dashboard static entrypoint."""
+async def serve_tma_ui(
+    request: Request,
+    db: AsyncSession = Depends(get_session),
+):
+    """Serves a completely blank 401 response unless authenticated via MCP authorization key."""
+    auth = await try_authenticate_request(request, db, required_scopes=["read"])
+    if auth is None:
+        return _blank_unauth_response(request, status.HTTP_401_UNAUTHORIZED)
     if _TMA_DIR is None:
-        return {"status": "healthy"}
+        return {"status": "authenticated"}
     return FileResponse(str(_TMA_DIR / "index.html"))
+
+
+@app.get("/tma-static/{asset_path:path}", include_in_schema=False)
+async def serve_tma_asset(
+    asset_path: str,
+    request: Request,
+    db: AsyncSession = Depends(get_session),
+):
+    """Serves UI static files ONLY when authenticated with a valid MCP authorization key."""
+    auth = await try_authenticate_request(request, db, required_scopes=["read"])
+    if auth is None:
+        return _blank_unauth_response(request, status.HTTP_401_UNAUTHORIZED)
+    if _TMA_DIR is None:
+        return _blank_unauth_response(request, status.HTTP_404_NOT_FOUND)
+    base_dir = _TMA_DIR.resolve()
+    target = (base_dir / asset_path.lstrip("/")).resolve()
+    if not target.is_relative_to(base_dir) or not target.is_file():
+        return _blank_unauth_response(request, status.HTTP_404_NOT_FOUND)
+    return FileResponse(str(target))
 
 
 @app.post("/api/v1/telegram/webhook")
@@ -722,27 +829,35 @@ async def telegram_webhook(request: Request):
     if not configured_secret:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Telegram webhook is disabled until TELEGRAM_WEBHOOK_SECRET is configured.",
+            detail="Service unavailable",
         )
     header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if not hmac.compare_digest(header_secret, configured_secret):
+        setattr(request.state, "_auth_failure_recorded", True)
+        record_auth_failure(
+            get_effective_client_ip(request),
+            reason="invalid_webhook_secret",
+            is_external=not is_direct_loopback(request),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid Telegram webhook secret token.",
+            detail="Forbidden",
         )
 
     try:
         update_data = await request.json()
     except Exception:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON update payload.")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payload")
 
     result = await process_telegram_webhook_update(update_data)
     return {"ok": True, **result}
 
 
 @app.post("/api/v1/tma/auth")
-async def tma_authenticate(payload: TmaAuthRequest):
+async def tma_authenticate(payload: TmaAuthRequest, request: Request):
     """Verifies Telegram WebApp.initData via HMAC-SHA256 and returns a short-lived JWT."""
+    client_ip = get_effective_client_ip(request)
+    is_external = not is_direct_loopback(request)
     try:
         verified = verify_telegram_init_data(payload.init_data)
         token = create_tma_jwt(verified.get("user", {}))
@@ -754,11 +869,18 @@ async def tma_authenticate(payload: TmaAuthRequest):
             "start_param": verified.get("start_param", ""),
         }
     except PermissionError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+        logger.warning("TMA auth forbidden from %s: %s", client_ip, exc)
+        setattr(request.state, "_auth_failure_recorded", True)
+        record_auth_failure(client_ip, reason="tma_forbidden", is_external=is_external)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
+        logger.warning("TMA auth failed from %s: %s", client_ip, exc)
+        setattr(request.state, "_auth_failure_recorded", True)
+        record_auth_failure(client_ip, reason="tma_invalid_init_data", is_external=is_external)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+        logger.warning("TMA auth unavailable: %s", exc)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service unavailable")
 
 
 @app.get("/api/v1/tma/dashboard")

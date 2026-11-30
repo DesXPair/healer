@@ -25,9 +25,9 @@ from typing import List, Optional
 from sqlalchemy import select, update
 
 from sentinel_daemon.config import settings
-from sentinel_daemon.database import ApiKey, Tenant, get_engine, init_db, get_sessionmaker
+from sentinel_daemon.database import ApiKey, BlockedIP, Tenant, get_engine, init_db, get_sessionmaker
 from sentinel_daemon.executor import policy_manager
-from sentinel_daemon.security import generate_new_api_key
+from sentinel_daemon.security import generate_new_api_key, unblock_ip_in_db
 
 
 async def cmd_keygen(name: str, scopes_str: str) -> None:
@@ -219,6 +219,40 @@ def cmd_logs(lines: int = 50, audit: bool = False) -> None:
             print("journalctl command failed. Check /var/log/syslog or audit log with --audit.")
 
 
+async def cmd_blocked_ips() -> None:
+    """Lists currently persisted brute-force blocked IPs from database."""
+    await init_db()
+    session_factory = get_sessionmaker()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    async with session_factory() as session:
+        res = await session.execute(select(BlockedIP).order_by(BlockedIP.blocked_until.desc()))
+        rows = res.scalars().all()
+        print("\nPersisted Brute-Force IP Blocks:")
+        print(f"{'IP Address':<22} {'Strikes':<8} {'Reason':<28} {'Blocked Until (UTC)'}")
+        print("-" * 85)
+        active = 0
+        for r in rows:
+            until_dt = r.blocked_until
+            if until_dt.tzinfo is None:
+                until_dt = until_dt.replace(tzinfo=datetime.timezone.utc)
+            if until_dt > now:
+                active += 1
+                print(f"{r.ip_address:<22} {r.strike_count:<8} {r.reason[:26]:<28} {until_dt.isoformat()}")
+        if active == 0:
+            print("  (No active blocked IPs)")
+        print("\n")
+
+
+async def cmd_unblock_ip(ip_address: str) -> None:
+    """Clears an IP ban from the database (restart daemon to flush in-memory shield immediately)."""
+    await init_db()
+    removed = await unblock_ip_in_db(ip_address.strip())
+    if removed:
+        print(f"Unblocked IP '{ip_address}' in database. Run 'systemctl restart sentinel-healer' to clear RAM cache immediately if active.")
+    else:
+        print(f"No persisted ban found for IP '{ip_address}'.")
+
+
 def cli_entrypoint() -> None:
     """Main CLI argument parser entrypoint."""
     parser = argparse.ArgumentParser(
@@ -257,6 +291,11 @@ def cli_entrypoint() -> None:
     p_logs.add_argument("-n", "--lines", type=int, default=50, help="Number of lines")
     p_logs.add_argument("--audit", action="store_true", help="View audit.jsonl instead of systemd journal")
 
+    # blocked-ips / unblock-ip
+    subparsers.add_parser("blocked-ips", help="List persisted brute-force blocked IPs")
+    p_unblock = subparsers.add_parser("unblock-ip", help="Remove a brute-force IP ban from DB")
+    p_unblock.add_argument("ip_address", help="IP address to unblock")
+
     args = parser.parse_args()
 
     if not args.subcommand:
@@ -269,6 +308,10 @@ def cli_entrypoint() -> None:
         asyncio.run(cmd_list_keys())
     elif args.subcommand == "revoke-key":
         asyncio.run(cmd_revoke_key(args.identifier))
+    elif args.subcommand == "blocked-ips":
+        asyncio.run(cmd_blocked_ips())
+    elif args.subcommand == "unblock-ip":
+        asyncio.run(cmd_unblock_ip(args.ip_address))
     elif args.subcommand == "status":
         cmd_status()
     elif args.subcommand == "port":

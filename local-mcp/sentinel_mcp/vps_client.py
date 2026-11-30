@@ -1,4 +1,8 @@
-"""Signed HTTP/HTTPS client for the monitoring service."""
+"""Signed HTTP/HTTPS client for the SentinelHeal VPS monitoring & log daemon.
+
+Automatically authenticates every request using SENTINEL_VPS_URL and SENTINEL_API_KEY
+with per-request HMAC-SHA256 signatures and timestamp replay protection.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 from typing import Any, Dict, List, Optional
@@ -16,6 +21,47 @@ from urllib.parse import urlparse
 import httpx
 
 logger = logging.getLogger("sentinel.mcp.client")
+
+CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9_.\-]+$")
+
+
+def _parse_docker_labels(labels_raw: Any) -> Dict[str, str]:
+    """Extracts relevant Dokploy/Compose identifiers from Docker labels string or dict."""
+    if isinstance(labels_raw, dict):
+        return {str(k): str(v) for k, v in labels_raw.items()}
+    parsed: Dict[str, str] = {}
+    if not isinstance(labels_raw, str):
+        return parsed
+    for item in labels_raw.split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            k = k.strip()
+            if k in (
+                "dokploy.application",
+                "dokploy.project",
+                "com.docker.compose.service",
+                "com.docker.compose.project",
+                "com.docker.swarm.service.name",
+            ):
+                parsed[k] = v.strip()
+    return parsed
+
+
+def _summarize_container(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Compacts raw `docker ps` JSON row into clean AI-readable container metadata."""
+    labels = _parse_docker_labels(raw.get("Labels", ""))
+    return {
+        "id": raw.get("ID", ""),
+        "name": raw.get("Names", ""),
+        "image": raw.get("Image", ""),
+        "state": raw.get("State", ""),
+        "status": raw.get("Status", ""),
+        "health": raw.get("HealthStatus", ""),
+        "ports": raw.get("Ports", ""),
+        "dokploy_app": labels.get("dokploy.application") or None,
+        "dokploy_project": labels.get("dokploy.project") or None,
+        "compose_service": labels.get("com.docker.compose.service") or labels.get("com.docker.swarm.service.name") or None,
+    }
 
 
 class SSHTunnelManager:
@@ -186,15 +232,19 @@ class SentinelVpsClient:
                 if resp.status_code == 401:
                     raise PermissionError(
                         f"Authentication failed (401 Unauthorized) connecting to {url}. "
-                        "Verify your SENTINEL_API_KEY or timestamp sync."
+                        "Verify SENTINEL_API_KEY and system clock sync in MCP env configuration."
                     )
                 if resp.status_code == 403:
                     raise PermissionError(
-                        f"Forbidden (403): Request rejected. Response: {resp.text}"
+                        f"Blocked or forbidden (403) at {url}: IP may be temporarily blocked by brute-force protection."
                     )
                 if resp.status_code == 429:
                     raise PermissionError(
-                        f"Rate limit active: {resp.text}"
+                        f"Rate limit active (429) at {url}: temporary cooldown in effect."
+                    )
+                if resp.status_code == 503:
+                    raise ConnectionError(
+                        f"Service temporarily unavailable (503) at {url}: VPS daemon may be in brute-force lockdown cooldown."
                     )
                 resp.raise_for_status()
                 return resp.json()
@@ -204,17 +254,151 @@ class SentinelVpsClient:
                 )
 
     async def get_health(self) -> Dict[str, Any]:
-        """Checks remote daemon health."""
-        url = f"{self.base_url}/api/v1/health"
-        headers = {}
-        if self.cf_client_id and self.cf_client_secret:
-            headers["CF-Access-Client-Id"] = self.cf_client_id
-            headers["CF-Access-Client-Secret"] = self.cf_client_secret
+        """Checks authenticated remote VPS daemon health, version, uptime, and queue status."""
+        return await self._request(
+            method="GET",
+            path="/api/v1/health/details",
+        )
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.get(url, headers=headers)
-            resp.raise_for_status()
-            return resp.json()
+    async def list_containers(self) -> Dict[str, Any]:
+        """Lists running Docker/Dokploy containers on the VPS in compact structured form."""
+        res = await self.run_diagnostic(command="docker_ps")
+        containers: List[Dict[str, Any]] = []
+        stdout = res.get("stdout", "") or ""
+        for line in stdout.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                raw = json.loads(s)
+                containers.append(_summarize_container(raw))
+            except Exception:
+                continue
+        return {
+            "success": bool(res.get("success", False)),
+            "count": len(containers),
+            "containers": containers,
+            "duration_ms": res.get("duration_ms"),
+        }
+
+    async def get_container_logs(self, container: str = "", tail_lines: int = 100) -> Dict[str, Any]:
+        """Fetches recent stdout/stderr logs from a VPS Docker container.
+
+        Supports exact container ID/name as well as partial Dokploy app or service names.
+        """
+        clamped_lines = max(1, min(int(tail_lines or 100), 1000))
+        query = (container or "").strip()
+
+        if not query:
+            listed = await self.list_containers()
+            return {
+                "success": False,
+                "error": "No container specified.",
+                "hint": "Pass an exact container 'name'/'id' or partial app name from 'available_containers'.",
+                "available_containers": [
+                    {
+                        "name": c["name"],
+                        "id": c["id"],
+                        "dokploy_app": c["dokploy_app"],
+                        "compose_service": c["compose_service"],
+                        "status": c["status"],
+                    }
+                    for c in listed.get("containers", [])
+                ],
+            }
+
+        # Fast path: direct lookup when input is a valid Docker container identifier
+        if CONTAINER_NAME_RE.match(query):
+            try:
+                res = await self.run_diagnostic(
+                    command="docker_logs",
+                    target=query,
+                    tail_lines=clamped_lines,
+                )
+                return {
+                    "success": bool(res.get("success", False)),
+                    "container": query,
+                    "tail_lines": clamped_lines,
+                    "logs": res.get("stdout", ""),
+                    "stderr": res.get("stderr", ""),
+                    "exit_code": res.get("exit_code", 0),
+                    "duration_ms": res.get("duration_ms"),
+                }
+            except httpx.HTTPStatusError as exc:
+                if exc.response is None or exc.response.status_code != 400:
+                    raise
+
+        # Smart resolution fallback: match partial name / Dokploy app / compose service via docker_ps
+        listed = await self.list_containers()
+        containers = listed.get("containers", [])
+        q_lower = query.lower()
+
+        exact_matches = [
+            c for c in containers
+            if q_lower in {
+                str(c.get("name", "")).lower(),
+                str(c.get("id", "")).lower(),
+                str(c.get("dokploy_app") or "").lower(),
+                str(c.get("compose_service") or "").lower(),
+            }
+        ]
+        matches = exact_matches or [
+            c for c in containers
+            if any(
+                q_lower in str(c.get(field) or "").lower()
+                for field in ("name", "id", "dokploy_app", "dokploy_project", "compose_service", "image")
+            )
+        ]
+
+        if len(matches) == 1:
+            target_name = matches[0]["name"] or matches[0]["id"]
+            res = await self.run_diagnostic(
+                command="docker_logs",
+                target=target_name,
+                tail_lines=clamped_lines,
+            )
+            return {
+                "success": bool(res.get("success", False)),
+                "container": target_name,
+                "resolved_from": query,
+                "dokploy_app": matches[0].get("dokploy_app"),
+                "tail_lines": clamped_lines,
+                "logs": res.get("stdout", ""),
+                "stderr": res.get("stderr", ""),
+                "exit_code": res.get("exit_code", 0),
+                "duration_ms": res.get("duration_ms"),
+            }
+
+        if len(matches) > 1:
+            return {
+                "success": False,
+                "error": f"Multiple containers matched '{query}'. Specify exact container name or ID.",
+                "matches": [
+                    {
+                        "name": c["name"],
+                        "id": c["id"],
+                        "dokploy_app": c["dokploy_app"],
+                        "compose_service": c["compose_service"],
+                        "status": c["status"],
+                    }
+                    for c in matches
+                ],
+            }
+
+        return {
+            "success": False,
+            "error": f"No running container matched '{query}'.",
+            "available_containers": [
+                {
+                    "name": c["name"],
+                    "id": c["id"],
+                    "dokploy_app": c["dokploy_app"],
+                    "compose_service": c["compose_service"],
+                    "status": c["status"],
+                }
+                for c in containers
+            ],
+        }
 
     async def batch_get_dossiers(self, git_remotes: List[str]) -> Dict[str, Any]:
         """Queries pending errors and dossiers matching multiple git remotes in one call."""
